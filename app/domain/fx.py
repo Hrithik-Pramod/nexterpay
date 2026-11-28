@@ -70,26 +70,58 @@ class FxError(DomainError):
 def parse_amount(text: str) -> Decimal:
     """A figure typed by a person, into something arithmetic can be done with.
 
-    Deliberately strict about what it accepts and deliberately generous about
-    formatting. "1,250,000.50" and "1250000.50" are the same number and both
-    get typed; "about 1.2m" is not a number and must not become one, because
-    the value is going to a counterparty as a commitment.
+    Read the same way the settlement parser reads one, because it is the same
+    desk typing the same numbers, and until 28 November the two disagreed.
 
-    Floats are never involved. 0.1 + 0.2 is not 0.3 in binary floating point,
-    and this is somebody's money.
+    This used to strip commas and spaces and treat whatever was left as an
+    Anglo number. NexterPay do not write Anglo numbers. Their own settlement
+    blocks, the ones this platform was built to read, look like:
+
+        XOF: 20100000/585=34 358,974
+        = 39 309,469 USDT
+
+    Space for thousands, comma for the decimal point. Typed into `/npsettle`
+    that parsed correctly, because `settlement_text.parse_figure` was written
+    against their real traffic. Typed into `/npordercl` - the same figure, by
+    the same person, minutes apart - the old rule here stripped the space and
+    the comma and read `34 358,974` as **34,358,974**. A thousand times too
+    big, silently, on a number that goes to a client as a commitment.
+
+    It ran the other way too: `1.000,50` became `1.00050`, and `1,25` became
+    `125`.
+
+    Nothing caught it because each parser was tested against the format its
+    author had in mind, and no test ever put the same string through both.
+    Found on 28 November, the day before going live, by doing exactly that.
+
+    The rules now live in one place. `parse_figure` already handles the hard
+    part - a space group means the comma is a decimal point, the last of a
+    comma and a dot wins, and bare comma groups of exactly three digits are
+    thousands - and it earned those rules against real messages rather than
+    examples chosen to suit them.
+
+    What stays here is what this function knows that the other does not: an
+    amount must be positive, and the refusal has to say what was wanted.
+    Floats are never involved anywhere: 0.1 + 0.2 is not 0.3 in binary
+    floating point, and this is somebody's money.
     """
-    cleaned = (text or "").strip().replace(",", "").replace(" ", "")
-    if not cleaned:
+    # Imported here rather than at module scope: `settlement_text` is pure
+    # domain and this module is not, so keeping the dependency one-way and
+    # local leaves `settlement_text` importable on its own.
+    from app.domain.settlement_text import SettlementTextError, parse_figure
+
+    raw = (text or "").strip()
+    if not raw:
         raise FxError("That is empty. Give me a number.")
-    if not re.fullmatch(r"\d+(\.\d+)?", cleaned):
-        raise FxError(
-            f"“{text.strip()}” is not a number I can use. Digits and a decimal "
-            f"point only - no currency symbols, no words."
-        )
+
     try:
-        value = Decimal(cleaned)
-    except InvalidOperation:
-        raise FxError(f"“{text.strip()}” is not a number I can use.") from None
+        value = parse_figure(raw)
+    except (SettlementTextError, InvalidOperation):
+        raise FxError(
+            f"“{raw}” is not a number I can use. Digits, with a decimal "
+            f"point or comma - no currency symbols, no words."
+        ) from None
+
     if value <= 0:
         raise FxError("That has to be more than zero.")
     return value
