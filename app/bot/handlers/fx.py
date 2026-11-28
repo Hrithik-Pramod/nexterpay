@@ -116,10 +116,32 @@ def parse_pair(text: str) -> tuple[Decimal, str]:
         raise fx.FxError(
             "Give me the amount and the currency, like “250000 EUR”."
         )
-    amount = fx.parse_amount(parts[0])
-    currency = parts[1].strip().upper()
+
+    # The currency is the last word; everything before it is the amount.
+    #
+    # This took `parts[0]` as the amount and `parts[1]` as the currency, which
+    # assumes the figure is a single word. NexterPay's figures are not: they
+    # group thousands with spaces, as their own settlement blocks do -
+    # `= 39 309,469 USDT`. Typed here, `35 000 USDT` split into three, the
+    # amount became 35, and the refusal read
+    #
+    #     “000” does not look like a currency.
+    #
+    # which names a token the person did not type as a currency and says
+    # nothing about the real problem. Meanwhile `/npsettle` accepted the same
+    # figure, because `parse_figure` has understood space groups since it was
+    # written against their real messages.
+    #
+    # Reading from the right fixes it without loosening anything: `250000 EUR`
+    # still parses, `35 000 USDT` now parses, and `35 000` on its own is still
+    # refused for having no currency.
+    #
+    # Found on 28 November driving the INR corridor end to end, one step after
+    # the number parser itself was unified.
+    currency = parts[-1].strip().upper()
     if not currency.isalpha() or not 2 <= len(currency) <= 8:
-        raise fx.FxError(f"“{parts[1]}” does not look like a currency.")
+        raise fx.FxError(f"“{parts[-1]}” does not look like a currency.")
+    amount = fx.parse_amount(" ".join(parts[:-1]))
     return amount, currency
 
 

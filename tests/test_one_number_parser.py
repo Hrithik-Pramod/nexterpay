@@ -137,3 +137,62 @@ def test_a_rate_is_read_the_same_way_as_an_amount() -> None:
     assert "rate" in str(caught.value), (
         "the refusal should say a rate was wanted, not a number"
     )
+
+
+# --------------------------------------------------------------------------
+# "Amount and currency" has to accept the amounts this desk writes
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("typed,amount,currency", [
+    # Space-grouped, which is how their settlement blocks read.
+    ("35 000 USDT", "35000", "USDT"),
+    ("3 158 750 INR", "3158750", "INR"),
+    ("1 250 000,50 INR", "1250000.50", "INR"),
+    # European decimal, no grouping.
+    ("89,50 INR", "89.50", "INR"),
+    # Anglo, which also has to keep working.
+    ("250000 EUR", "250000", "EUR"),
+    ("1,250,000.75 USDT", "1250000.75", "USDT"),
+    ("100 usdt", "100", "USDT"),
+])
+def test_an_amount_may_contain_spaces(typed, amount, currency) -> None:
+    """The currency is the last word, not the second one.
+
+    `parse_pair` took `parts[0]` as the amount and `parts[1]` as the currency,
+    which assumes the figure is a single word. NexterPay's figures are not -
+    their own settlement blocks read `= 39 309,469 USDT`.
+
+    So `35 000 USDT` split into three, the amount became 35, and the refusal
+    read "“000” does not look like a currency" - naming a token the person
+    never typed as a currency and saying nothing about the real problem.
+    Meanwhile `/npsettle` accepted the identical figure.
+
+    Found on 28 November driving the INR corridor end to end, one step after
+    the two number parsers were unified - the same fault in a different
+    disguise, which is why it survived that fix.
+    """
+    from decimal import Decimal
+
+    from app.bot.handlers.fx import parse_pair
+
+    assert parse_pair(typed) == (Decimal(amount), currency)
+
+
+@pytest.mark.parametrize("typed", [
+    "250000",        # no currency at all
+    "35 000",        # looks like two words, neither is a currency
+    "abc USDT",      # not a number
+    "USDT",          # currency only
+])
+def test_an_amount_without_a_currency_is_still_refused(typed) -> None:
+    """Reading from the right must not make this generous about meaning.
+
+    An amount with no currency is not an amount: the figure goes to a
+    counterparty as a commitment, and "250,000" on its own has been wrong at
+    least once in the history of every payments business.
+    """
+    from app.bot.handlers.fx import parse_pair
+    from app.domain import fx
+
+    with pytest.raises(fx.FxError):
+        parse_pair(typed)
