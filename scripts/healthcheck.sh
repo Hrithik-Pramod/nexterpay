@@ -199,9 +199,30 @@ send() {
     echo "      -c \"select telegram_chat_id, kind, department from chats where kind = 'operations';\"" >&2
     return 1
   fi
-  curl -sS --max-time 20 \
-    -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
-    --data-urlencode "chat_id=${HEALTHCHECK_CHAT_ID}" \
+  # `$chat`, not `$HEALTHCHECK_CHAT_ID`.
+  #
+  # This line said `${HEALTHCHECK_CHAT_ID}` until the first time anything ran
+  # it, which was on the server with the bot deliberately stopped. Two faults
+  # in one expression: under `set -u` an unset variable aborts the script, so
+  # the alert did not merely go astray - it was never sent and the state file
+  # was never written; and had it been set to empty rather than absent, it
+  # would have quietly thrown away the chat id the lookup had just found.
+  #
+  # Nothing caught it because every test either passed --dry-run, which
+  # returns above this line, or stopped at the refusal above it. The curl had
+  # never been executed by anything. That is the same "never run is not the
+  # same as works" that the importer, restore.sh and the first three commands
+  # of DEPLOY.md each turned out to be, and it is why TELEGRAM_API_BASE
+  # exists below: so a test can point this at a local server and actually
+  # make the call.
+  #
+  # --fail so an HTTP error from Telegram is a failure here too. Under
+  # `set -e` that aborts before the state file is written, which means the
+  # next tick tries again - the right behaviour for an alert that did not
+  # arrive.
+  curl -sS --fail --max-time 20 \
+    -X POST "${TELEGRAM_API_BASE:-https://api.telegram.org}/bot${BOT_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${chat}" \
     --data-urlencode "text=${text}" \
     -o /dev/null
 }

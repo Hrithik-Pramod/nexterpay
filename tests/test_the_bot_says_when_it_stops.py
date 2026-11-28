@@ -26,9 +26,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import time
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import unquote_plus
 
 import pytest
 
@@ -141,6 +144,11 @@ def run(tmp_path, *args, age_seconds=None, env=None):
         "HEALTHCHECK_CHAT_ID": "-1001234567890",
         **(env or {}),
     }
+    # A value of None means "not set at all", which is a different thing from
+    # empty under `set -u` and is what cron and the real server actually give
+    # it. Needed because passing the whole of os.environ means nothing is
+    # ever absent, which is how the unbound-variable crash got through.
+    environment = {k: v for k, v in environment.items() if v is not None}
     return subprocess.run(
         ["bash", str(SCRIPT), *args],
         capture_output=True, text=True, env=environment, cwd=str(tmp_path),
@@ -236,6 +244,138 @@ def test_status_is_readable_by_a_person(tmp_path) -> None:
 
     unhealthy = run(tmp_path, "--status", age_seconds=9999)
     assert "NOT HEALTHY" in unhealthy.stdout
+
+
+def test_the_alert_is_really_sent_to_the_chat_we_found(tmp_path) -> None:
+    """The send path, executed rather than described.
+
+    Every test above this one either passes --dry-run, which returns before
+    the curl, or stops at the refusal before it. So the line that actually
+    sends the alert had never been run by anything - and when the server ran
+    it for the first time, with the bot deliberately stopped, it named
+    `$HEALTHCHECK_CHAT_ID` instead of the chat id the lookup had just found.
+    Unset on that machine, so `set -u` aborted the script: no alert, and no
+    state file either.
+
+    This stands a real HTTP server in front of it and reads what arrives.
+
+    `HEALTHCHECK_CHAT_ID` is deliberately **not set** and the chat id comes
+    from the cache instead, so the two possible sources hold different
+    values. Without that the test passes against the broken version, because
+    `$HEALTHCHECK_CHAT_ID` and `$chat` happen to be equal - which is exactly
+    what the first version of this test did, and it is the same fault as the
+    three guards in this suite that were weaker than their own failure
+    messages.
+    """
+    received: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - http.server's name
+            length = int(self.headers.get("Content-Length", 0))
+            received.append(self.rfile.read(length).decode())
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, *args) -> None:
+            pass
+
+    (tmp_path / "var").mkdir(exist_ok=True)
+    (tmp_path / "var" / "healthcheck.chat").write_text("-100777111")
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = run(
+            tmp_path, age_seconds=1200,
+            env={
+                "TELEGRAM_API_BASE": f"http://127.0.0.1:{server.server_port}",
+                "HEALTHCHECK_CHAT_ID": None,
+            },
+        )
+    finally:
+        server.shutdown()
+
+    assert "unbound variable" not in result.stderr, result.stderr
+    assert received, f"nothing was sent:\n{result.stdout}\n{result.stderr}"
+
+    body = unquote_plus(received[0])
+    assert "chat_id=-100777111" in body, (
+        f"the alert went to the wrong chat, or to none:\n{body}"
+    )
+    assert "stopped responding" in body
+
+
+def test_an_alert_that_did_not_arrive_is_tried_again(tmp_path) -> None:
+    """Telegram refusing must not count as having told somebody.
+
+    Without `--fail` curl exits 0 on an HTTP 400, the script carries on and
+    writes "down, already alerted" into the state file, and the next tick
+    says nothing. The outage is then entirely silent for as long as it lasts,
+    which is worse than having no health check, because the health check is
+    believed to be working.
+    """
+    class Refusing(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - http.server's name
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b'{"ok":false,"description":"chat not found"}')
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Refusing)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = run(
+            tmp_path, age_seconds=1200,
+            env={"TELEGRAM_API_BASE": f"http://127.0.0.1:{server.server_port}"},
+        )
+    finally:
+        server.shutdown()
+
+    assert result.returncode != 0
+    state = tmp_path / "var" / "healthcheck.state"
+    assert not state.exists() or "STATE=down" not in state.read_text(), (
+        "a refused send was recorded as an alert that had been delivered - "
+        "the next tick will stay quiet and the outage goes unreported"
+    )
+
+
+def test_it_survives_cron_s_empty_environment(tmp_path) -> None:
+    """Run the way cron runs it, which is not the way a test harness does.
+
+    `set -u` and an *absent* variable is a different thing from `set -u` and
+    an empty one, and every test here passed the whole of `os.environ`, so
+    nothing was ever absent. The script died on the server at the first
+    variable it referenced without a default - on the one run that mattered,
+    with the bot already down.
+
+    Cron gives a job almost nothing. This gives it the same.
+    """
+    var = tmp_path / "var"
+    var.mkdir(exist_ok=True)
+    beat = var / "heartbeat"
+    beat.write_text("test\n")
+    stamp = time.time() - 1200
+    os.utime(beat, (stamp, stamp))
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--dry-run"],
+        capture_output=True, text=True, cwd=str(tmp_path),
+        env={
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "PROJECT_DIR": str(tmp_path),
+            "VAR_DIR": str(var),
+        },
+    )
+
+    assert "unbound variable" not in result.stderr, result.stderr
+    assert "WOULD SEND" in result.stdout, (
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
 
 
 def test_status_says_where_the_alert_would_go(tmp_path) -> None:
