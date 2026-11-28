@@ -169,6 +169,10 @@ if [[ "$MODE" == "status" ]]; then
     echo "Alerts go NOWHERE - no HEALTHCHECK_CHAT_ID and no Operations group found"
   fi
 
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Alerts CANNOT be sent - curl is not installed (apt-get install -y curl)"
+  fi
+
   if [[ -f "$LAST_RUN_FILE" ]]; then
     echo "This check last ran $(( ( now - $(stat -c %Y "$LAST_RUN_FILE") ) / 60 )) minutes ago"
   else
@@ -189,6 +193,16 @@ send() {
   if [[ "$MODE" == "dry-run" ]]; then
     printf 'WOULD SEND to %s: %s\n' "${chat:-<nowhere - no Operations group found>}" "$text"
     return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    # Checked rather than assumed. curl is on almost every host and is not on
+    # some - python:3.12-slim, where this suite runs on the server, has no
+    # curl at all. Without this the alert fails with "curl: command not
+    # found" at the one moment anybody needed it, having already been
+    # recorded as sent.
+    echo "healthcheck: curl is not installed - the alert cannot be sent." >&2
+    echo "  apt-get install -y curl" >&2
+    return 1
   fi
   if [[ -z "${BOT_TOKEN:-}" || -z "$chat" ]]; then
     echo "healthcheck: nowhere to send the alert." >&2

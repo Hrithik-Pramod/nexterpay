@@ -25,6 +25,7 @@ text instead of running something.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -246,6 +247,73 @@ def test_status_is_readable_by_a_person(tmp_path) -> None:
     assert "NOT HEALTHY" in unhealthy.stdout
 
 
+def test_the_curl_sends_to_the_chat_the_script_resolved(tmp_path) -> None:
+    """A backstop for the two tests below, which need curl and are skipped
+    where there is none - python:3.12-slim, which is where this suite runs
+    on the server, has no curl.
+
+    Reading source text is exactly what the three weak guards in this suite
+    did, so this is a backstop and not the test: `test_a_curl_is_missing_is_
+    not_a_silent_failure` covers the missing-curl case by running it, and
+    the executed send test below covers the rest wherever curl exists. What
+    this adds is that the specific regression which reached the server -
+    naming `$HEALTHCHECK_CHAT_ID` rather than the resolved `$chat` - cannot
+    come back unnoticed on a machine with no curl.
+    """
+    body = (Path(__file__).resolve().parents[1] / "scripts" / "healthcheck.sh").read_text()
+    sending = [line for line in body.splitlines() if "chat_id=" in line and "curl" not in line]
+    sending = [line for line in sending if not line.lstrip().startswith("#")]
+
+    assert sending, "could not find the line that sets chat_id"
+    for line in sending:
+        assert "${chat}" in line, (
+            f"the alert's chat_id does not come from the resolved chat:\n  {line.strip()}"
+        )
+
+
+def test_curl_missing_is_not_a_silent_failure(tmp_path) -> None:
+    """A host without curl must say so, not fail at the moment of use.
+
+    Found when the server's own test run - inside python:3.12-slim - could
+    not execute the send path at all. The script would have behaved the same
+    way on any host without curl: an alert recorded as sent, and nothing
+    delivered.
+    """
+    fake_path = tmp_path / "bin"
+    fake_path.mkdir()
+    for needed in ("bash", "date", "stat", "mkdir", "cat", "tr", "printf"):
+        source = shutil.which(needed)
+        if source:
+            (fake_path / needed).symlink_to(source)
+
+    var = tmp_path / "var"
+    var.mkdir(exist_ok=True)
+    beat = var / "heartbeat"
+    beat.write_text("test\n")
+    stamp = time.time() - 1200
+    os.utime(beat, (stamp, stamp))
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        capture_output=True, text=True, cwd=str(tmp_path),
+        env={
+            "PATH": str(fake_path),
+            "PROJECT_DIR": str(tmp_path),
+            "VAR_DIR": str(var),
+            "BOT_TOKEN": "test-token",
+            "HEALTHCHECK_CHAT_ID": "-1001234567890",
+        },
+    )
+
+    assert result.returncode != 0
+    assert "curl is not installed" in result.stderr, result.stderr
+    state = var / "healthcheck.state"
+    assert not state.exists() or "STATE=down" not in state.read_text(), (
+        "recorded the alert as sent when it could not be sent at all"
+    )
+
+
+@pytest.mark.skipif(shutil.which("curl") is None, reason="no curl on this host")
 def test_the_alert_is_really_sent_to_the_chat_we_found(tmp_path) -> None:
     """The send path, executed rather than described.
 
@@ -307,6 +375,7 @@ def test_the_alert_is_really_sent_to_the_chat_we_found(tmp_path) -> None:
     assert "stopped responding" in body
 
 
+@pytest.mark.skipif(shutil.which("curl") is None, reason="no curl on this host")
 def test_an_alert_that_did_not_arrive_is_tried_again(tmp_path) -> None:
     """Telegram refusing must not count as having told somebody.
 
