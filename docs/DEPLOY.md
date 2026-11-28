@@ -251,9 +251,9 @@ Follow **`docs/INTERNAL_TEST_RUNBOOK.md`** section 0 for group creation, then
 register them by sending these *inside the groups themselves*:
 
 ```
-/np_register_ops support                          ← in the Operations group
-/np_register_client support Acme Payments         ← in the client group
-/np_adduser senior_operator support               ← as a reply to yourself
+/npregisterops support                          ← in the Operations group
+/npregisterclient support Acme Payments         ← in the client group
+/npadduser senior_operator support               ← as a reply to yourself
 ```
 
 Then confirm everything before anyone tests:
@@ -372,8 +372,8 @@ docker compose down -v
 docker compose up -d
 ```
 
-Re-registration after a wipe is manual: `/np_register_ops`, `/np_register_client`
-for each client group, and `/np_adduser` for every member of staff. Budget for
+Re-registration after a wipe is manual: `/npregisterops`, `/npregisterclient`
+for each client group, and `/npadduser` for every member of staff. Budget for
 it rather than discovering it with the client waiting.
 
 ---
@@ -385,7 +385,7 @@ it rather than discovering it with the client waiting.
 | `bot` keeps restarting | Bad token, or database not up | `docker compose logs bot` |
 | `Unauthorized` in the logs | Token wrong or revoked | Check `.env`, get a fresh token from BotFather |
 | `migrate` exited non-zero | Database was not ready yet | `docker compose up -d` again; it retries |
-| Bot silent in a group | Group not registered | `/np_register_ops` or `/np_register_client` |
+| Bot silent in a group | Group not registered | `/npregisterops` or `/npregisterclient` |
 | No topics created | Topics off, or no Manage Topics | Run `preflight.py`; it names the problem |
 | Messages arriving twice | Two bot processes | Only ever run one. `docker compose ps` |
 | Container killed unexpectedly | Out of memory | `free -h`; rescale in the console |

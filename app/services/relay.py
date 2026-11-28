@@ -2236,8 +2236,8 @@ async def file_under(
     """
     if supplier.code is None:
         raise DomainError(
-            f"{supplier.name} has no code yet. An administrator can set one with "
-            f"/np_setcode inside their group."
+            f"{supplier.name} has no code yet. An administrator can set one "
+            f"with /npsetcode inside their group."
         )
     if item.supplier_id == supplier.id:
         return

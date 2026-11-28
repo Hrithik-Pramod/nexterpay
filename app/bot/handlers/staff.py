@@ -962,7 +962,10 @@ async def _apply(
     if action == "file":
         options = await _codeable(session, item)
         if not options:
-            return "No counterparties have codes yet - set one with /np_setcode"
+            return (
+                f"No counterparties have codes yet - set one with "
+                f"/{cmd.SETCODE}"
+            )
         await query.message.edit_reply_markup(
             reply_markup=kb.supplier_choices(item.id, options)
         )
@@ -973,8 +976,8 @@ async def _apply(
         candidates = await _linkable(session, item, linked)
         if not candidates and not linked:
             return (
-                "Nothing else to link to yet. Use /np_link with a reference for "
-                "an older or closed ticket."
+                f"Nothing else to link to yet. Use /{cmd.LINK} with a "
+                f"reference for an older or closed ticket."
             )
         await query.message.edit_reply_markup(
             reply_markup=kb.link_choices(item.id, candidates, linked)

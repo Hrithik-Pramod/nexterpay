@@ -143,7 +143,7 @@ async def check_client_group(bot: Bot, chat: Chat) -> None:
         warn(
             f"{info.title or label}: {client_name} has no four-letter code. "
             f"References will read #1000 rather than ACME-1000, and no request "
-            f"can be filed under this counterparty. Set one with /np_setcode "
+            f"can be filed under this counterparty. Set one with /npsetcode "
             f"inside their group."
         )
 
