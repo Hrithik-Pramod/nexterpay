@@ -118,4 +118,13 @@ if (( ${#all[@]} > KEEP_ALWAYS )); then
   done
 fi
 
-say "Done. ${#all[@]} backup(s) in ${BACKUP_DIR}"
+# Recounted, not reused.
+#
+# `all` was read before the rotation loop, so printing it here reports the
+# directory as it was a moment ago. Live on 28 November this said "Done. 10
+# backup(s)" one line before `--check` said "7 backups retained", because
+# three had been deleted in between. Both numbers were true about different
+# instants, which is the same fault the account importer had with "Loaded 19
+# rows" against a table holding 18: count the thing after doing the thing.
+mapfile -t remaining < <(ls -1t "${BACKUP_DIR}"/nexterpay-*.sql.gz 2>/dev/null || true)
+say "Done. ${#remaining[@]} backup(s) in ${BACKUP_DIR}"
