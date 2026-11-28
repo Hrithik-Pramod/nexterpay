@@ -250,11 +250,28 @@ send() {
 # --------------------------------------------------------------------------
 # Decide, and say it once
 # --------------------------------------------------------------------------
+# When the outage began, as opposed to when we noticed it.
+#
+# These are not the same instant and the difference is the whole gap between
+# ticks - up to five minutes from cron, and far more when somebody runs this
+# by hand. Recorded live on 28 November as "The bot is responding again, after
+# 1 minute(s)" for a bot that had been down for seven: SINCE was being set to
+# the moment of the alert.
+#
+# A wrong duration in an incident message is worse than no duration. Somebody
+# reading it tomorrow is deciding how much traffic was lost, and the number
+# they are given should be the one the heartbeat already knows.
+if (( age >= 0 )); then
+  outage_began=$(( now - age ))
+else
+  outage_began=$now
+fi
+
 if (( healthy )); then
   if [[ "$previous" == "down" ]]; then
-    down_since="${SINCE:-$now}"
-    minutes=$(( ( now - down_since ) / 60 ))
-    send "The bot is responding again, after ${minutes} minute(s). Anything a client sent while it was down is still in their group - it was not delivered to a topic here."
+    minutes=$(( ( now - ${SINCE:-$now} ) / 60 ))
+    if (( minutes == 1 )); then duration="1 minute"; else duration="${minutes} minutes"; fi
+    send "The bot is responding again. It was out for ${duration}. Anything a client sent while it was down is still in their group - it was not delivered to a topic here."
     echo "recovered after ${minutes}m"
   fi
   remember ok 0 "$now"
@@ -273,7 +290,7 @@ Nothing is being relayed in either direction while this lasts. On the server:
 
 if [[ "$previous" != "down" ]]; then
   send "$message"
-  remember down "$now" "$now"
+  remember down "$now" "$outage_began"
   echo "ALERT SENT: ${reason}"
 elif (( now - last_alert >= REMIND_SECONDS )); then
   send "$message"

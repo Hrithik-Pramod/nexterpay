@@ -230,6 +230,39 @@ def test_it_says_when_the_bot_comes_back(tmp_path) -> None:
     assert "responding again" in recovered.stdout
 
 
+def test_recovery_reports_the_outage_not_the_delay_in_noticing(tmp_path) -> None:
+    """How long it was down, not how long since we mentioned it.
+
+    These are different instants, separated by up to a cron interval and by
+    much more when somebody runs the check by hand. Seen live on 28 November:
+    a bot that had been down for seven minutes recovered with "after 1
+    minute(s)", because the outage was timed from the alert rather than from
+    the last heartbeat.
+
+    Somebody reading that line the next morning is working out how much
+    traffic was lost. The heartbeat already knows the answer.
+    """
+    run(tmp_path, "--dry-run", age_seconds=1800)     # noticed 30 minutes in
+    recovered = run(tmp_path, "--dry-run", age_seconds=5)
+
+    assert "responding again" in recovered.stdout
+    assert "30 minutes" in recovered.stdout, (
+        f"the outage was reported as something other than its real length:\n"
+        f"{recovered.stdout}"
+    )
+
+
+def test_one_minute_is_not_written_as_1_minute_s(tmp_path) -> None:
+    """Small, but this is a message a client-facing desk reads under
+    pressure, and "1 minute(s)" reads like a machine shrugging."""
+    run(tmp_path, "--dry-run", age_seconds=90)
+    # 90s is already stale at the default 300s threshold? No - force it.
+    run(tmp_path, "--dry-run", age_seconds=360, env={"STALE_SECONDS": "60"})
+    recovered = run(tmp_path, "--dry-run", age_seconds=5, env={"STALE_SECONDS": "60"})
+
+    assert "minute(s)" not in recovered.stdout
+
+
 def test_recovery_is_announced_once(tmp_path) -> None:
     run(tmp_path, "--dry-run", age_seconds=1200)
     run(tmp_path, "--dry-run", age_seconds=10)
