@@ -138,8 +138,25 @@ def parse_pair(text: str) -> tuple[Decimal, str]:
     #
     # Found on 28 November driving the INR corridor end to end, one step after
     # the number parser itself was unified.
+    # `isascii()` alongside `isalpha()`, which is not belt and braces.
+    # `str.isalpha()` is true of Cyrillic and Greek letters, so `ІNR` - with a
+    # Cyrillic І - was accepted here and is indistinguishable from `INR` on
+    # screen. The deal then prices, orders and confirms perfectly, the desk
+    # approves a preview that looks exactly right, and the mismatch only
+    # surfaces at settlement, where `corridors` is keyed on ASCII: the line
+    # `IN 3158750/89,50` does not match the deal it belongs to, and the deal
+    # sits at Awaiting settlement after the money has moved.
+    #
+    # It arrives by paste rather than by typing - a counterparty's message
+    # copied in carries whatever characters it was written with.
+    #
+    # Checked here as well as in `fx.parse_currency_code`, because this is the
+    # door the order flow actually uses: that function enforces three letters,
+    # which is ISO 4217 and therefore not USDT, so the order flow does not and
+    # cannot call it. Two checks because there are genuinely two rules, not
+    # because one of them is a copy.
     currency = parts[-1].strip().upper()
-    if not currency.isalpha() or not 2 <= len(currency) <= 8:
+    if not currency.isascii() or not currency.isalpha() or not 2 <= len(currency) <= 8:
         raise fx.FxError(f"“{parts[-1]}” does not look like a currency.")
     amount = fx.parse_amount(" ".join(parts[:-1]))
     return amount, currency

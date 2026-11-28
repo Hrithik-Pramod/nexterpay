@@ -204,6 +204,28 @@ def parse_figure(text: str) -> Decimal:
             )
             cleaned = cleaned.replace(",", "" if looks_grouped else ".")
 
+    # Decimal() accepts any Unicode decimal digit, so "١٢٣" becomes 123 and
+    # "३٥" - which is Devanagari three beside Arabic-Indic five, a string no
+    # reader of either script can make sense of - becomes 35.
+    #
+    # Refused rather than accepted, because the character set a figure is
+    # written in is evidence about where it came from. An amount typed by this
+    # desk is ASCII; one that is not arrived by paste from somewhere nobody
+    # has looked at. The preview does show the desk the normalised figure, so
+    # this is not the silent-misreading failure the rest of this module is
+    # about - but a zero-width space in the same position is already refused,
+    # and accepting one invisible intruder while refusing another is a rule
+    # nobody can hold in their head.
+    #
+    # Space characters are not covered by this: nbsp and narrow nbsp are how
+    # Word, Excel and several phone keyboards group thousands, they arrive in
+    # real pastes constantly, and they are stripped above before this runs.
+    if not all(character in "0123456789.-+" for character in cleaned):
+        raise SettlementTextError(
+            f"“{raw}” has a character in it that is not an ordinary digit. "
+            f"It may have been pasted from somewhere - retype it."
+        )
+
     try:
         value = Decimal(cleaned)
     except InvalidOperation:

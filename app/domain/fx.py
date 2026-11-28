@@ -143,11 +143,30 @@ def parse_currency_code(text: str) -> str:
     "rate on INR is 89.50" - and "rate on Indian Rupees is 89.50" is a
     different sentence somebody has to check. Three letters is also the whole
     of ISO 4217, so nothing legitimate is being refused.
+
+    Strict about the *alphabet* for a less obvious reason, found on 28
+    November sweeping unicode through every parser the day before go-live.
+    `str.isalpha()` is true of Cyrillic and Greek letters, so `ІNR` - with a
+    Cyrillic І - was accepted, and it is not distinguishable from `INR` on any
+    screen anybody involved will look at.
+
+    What that costs is not a wrong character in a label. The deal is created
+    on currency `ІNR`; the preview reads `ІNR`; the desk confirms it because
+    it looks exactly right; the client is told `ІNR`. Then at settlement
+    `corridors` is keyed on ASCII `INR`, so the line `IN 3158750/89,50` does
+    not match the deal it belongs to, and the deal sits at Awaiting settlement
+    with nothing visibly wrong with it. Two currencies that render identically
+    are also two separate buckets in `/npbook` and in every total built on it.
+
+    It arrives by paste, not by typing - a counterparty's WhatsApp message
+    copied into the order flow carries whatever characters it was written
+    with, invisibly. Which is the same shape as the two number parsers: silent,
+    unreadable on screen, and only discovered after money has moved.
     """
     cleaned = (text or "").strip().upper()
     if not cleaned:
         raise FxError("Which currency? Three letters, like INR.")
-    if not (len(cleaned) == 3 and cleaned.isalpha()):
+    if not (len(cleaned) == 3 and cleaned.isascii() and cleaned.isalpha()):
         raise FxError(
             f"“{text.strip()}” is not a three-letter currency code. INR, NGN, "
             f"PHP - three letters, nothing else."
