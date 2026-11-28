@@ -1,4 +1,6 @@
-# Deploying the test server
+# Deploying the server
+
+UAT today; see **Standing up production** below for what differs on the live box.
 
 > ## This deployment (created 25 August 2026)
 >
@@ -265,6 +267,50 @@ docker compose exec bot python scripts/preflight.py
 Fix whatever it reports. It catches the five setup mistakes that otherwise eat
 your first half hour.
 
+### The rest of the setup, in order
+
+Everything above was written in August, when registering a group and a person
+was the whole of it. These came later and a live desk needs them. Order
+matters: each one depends on the one above it.
+
+```
+/npsetcode ACME                     ← in the client group. Four letters.
+                                      Without it references read #1000 rather
+                                      than ACME-1000.
+/npsetgroupcode ACME                ← in the same group, if you want #ACME
+                                      shorthand. Answers in Operations, not
+                                      in the counterparty's room.
+/npsetlead                          ← as a reply to the person, in their
+                                      group. Who the desk tags by default.
+/npwallet <address>                 ← in Finance Operations. The address
+                                      incoming settlements are watched at.
+                                      Nothing matches payments until this is
+                                      set.
+```
+
+Then load the supplier account list, if NexterPay have sent one:
+
+```bash
+docker compose run --rm -v /root/ClientBalances.csv:/tmp/accounts.csv bot \
+  python -m scripts.import_supplier_accounts /tmp/accounts.csv --supplier BBS
+```
+
+Dry run by default; add `--confirm` to write. **Register the client companies
+first** - the importer links each account row to a client by name, and rows
+that match nothing are stored unresolved and do nothing until a reload.
+
+### Check it before anyone trades
+
+```
+/npgroups                           ← in Operations. Every group on the desk
+                                      and its code, including the gaps.
+/npfx                               ← should be empty on a new server.
+/npbook                             ← should be empty too.
+```
+
+An empty book on a new server is the point. If either shows anything, the
+database is not as new as you think.
+
 ---
 
 ## Running it day to day
@@ -443,6 +489,50 @@ When UAT is finished, **delete the server** in the console rather than leaving
 it idle. It holds test data and a bot token and there is no reason to keep
 either lying around. Note Hetzner's rule: *a powered-off server is still
 billed.* Only deleting it stops the charge.
+
+---
+
+## Standing up production
+
+Everything above builds a test server, and production differs in five ways.
+Written 28 November, the day before go-live.
+
+**A separate machine.** Not this one. Sandbox and live sharing a box means
+every test after go-live runs against real client data, and there is then
+nowhere to test a change before it reaches a client.
+
+**A separate bot.** A new token from BotFather, and Group Privacy turned
+**off** on it or it cannot see group messages at all. Reusing the test token
+is the quickest way to have a client receive a message meant for a test
+group - one bot cannot tell the two sets of chats apart.
+
+**An empty database.** Which is the right way to start, and means the groups,
+staff, clients, codes and wallet all go in by hand - about an hour with the
+bot, and it cannot begin until the live groups exist in Telegram. Follow
+section 7 in order.
+
+**Decide the region before creating it.** See the note at the top of this
+file: Hetzner has no UK location. If NexterPay need UK residency for client
+data, production needs a different provider, and that is far easier to settle
+now than to move a running server later.
+
+**Decide whose account it lives in.** This one is in a personal Hetzner
+account. For a payments business running live client traffic that is worth
+settling explicitly rather than by default.
+
+### Order on the day
+
+1. Create the server, run `bootstrap-server.sh`, clone, configure `.env`.
+2. `docker compose up -d` and check `docker compose ps` shows everything
+   healthy.
+3. Set `ADMIN_BOOTSTRAP_ID` to the first administrator's Telegram id, so
+   there is somebody who can register anything at all.
+4. Register the groups, staff, clients, codes and wallet - section 7.
+5. `preflight.py`, and fix whatever it reports.
+6. Clear `ADMIN_BOOTSTRAP_ID` and restart, now that real administrators
+   exist in the database.
+7. Take a backup before the first real trade, so there is a known-good
+   starting point: `bash scripts/backup.sh`.
 
 ---
 
