@@ -8,3 +8,7 @@ __pycache__/
 .ruff_cache/
 *.pdf
 page-*.jpg
+
+# The heartbeat and the health check's own state. Machine-local facts about
+# one running server, not source.
+var/

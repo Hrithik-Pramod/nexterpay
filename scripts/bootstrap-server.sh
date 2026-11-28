@@ -116,6 +116,20 @@ dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null 2>&1 || true
 say "Backups directory"
 install -d -o "$APP_USER" -g "$APP_USER" "/home/${APP_USER}/backups"
 
+say "Heartbeat directory"
+# Owned by uid 1000, which is the `nexterpay` user inside the bot image - not
+# by $APP_USER, whose uid on this host may be anything. The bot writes
+# var/heartbeat here every minute and scripts/healthcheck.sh reads its age
+# from outside Docker.
+#
+# Created here rather than left to Docker, because a bind mount whose host
+# directory does not exist is created by Docker owned by root, and the bot
+# then fails to write it every minute while looking perfectly healthy in
+# `docker compose ps`.
+install -d -o 1000 -g 1000 "/home/${APP_USER}/nexterpay/var" 2>/dev/null \
+  || warn "could not create the heartbeat directory - create it before deploying:
+    mkdir -p /root/nexterpay/var && chown 1000:1000 /root/nexterpay/var"
+
 cat <<EOF
 
 ────────────────────────────────────────────────────────────

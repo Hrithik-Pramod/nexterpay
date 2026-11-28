@@ -1,0 +1,272 @@
+"""The one failure that could not announce itself.
+
+Everything else in this product that can go wrong has been made to speak: a
+failed send says so, a refused command says why, a settlement that does not
+match says what it does not match. The bot stopping was the exception, and it
+could not be otherwise, because the thing that would have spoken is the thing
+that stopped. Clients would send messages into their groups and get silence,
+which looks exactly like a quiet night, and the first anybody would know is a
+client asking why nobody answered.
+
+So there are two halves and they are tested differently:
+
+  * `app/services/heartbeat.py` runs inside the bot and writes proof.
+  * `scripts/healthcheck.sh` runs on the host under cron, reads how old that
+    proof is, and sends the alert with curl.
+
+The script is **executed** here, not read. Every other shell script in this
+project is checked structurally because they need Docker and Postgres; this
+one needs neither if you give it a directory and `--dry-run`, so there is no
+excuse for inspecting its source and hoping. The guards in this suite that
+were weaker than their own failure messages were all guards that read source
+text instead of running something.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from app.services import heartbeat
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "healthcheck.sh"
+
+
+# --------------------------------------------------------------------------
+# The bot's half: prove it, then say so - in that order
+# --------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_beat_records_the_time(tmp_path) -> None:
+    path = tmp_path / "heartbeat"
+    when = datetime(2026, 11, 28, 19, 30, tzinfo=UTC)
+
+    async def fine() -> None:
+        return None
+
+    await heartbeat.beat(
+        ping_telegram=fine, ping_database=fine, path=path, now=lambda: when
+    )
+
+    assert path.exists()
+    assert "2026-11-28T19:30" in path.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["telegram", "database"])
+async def test_a_beat_writes_nothing_when_something_is_wrong(tmp_path, broken) -> None:
+    """The property the whole design rests on.
+
+    A heartbeat written before the checks, or written regardless of them,
+    would report health during a database outage - the exact failure it is
+    there to find. Asserted by running it rather than by reading the function
+    in the order the lines happen to appear.
+    """
+    path = tmp_path / "heartbeat"
+
+    async def fine() -> None:
+        return None
+
+    async def fails() -> None:
+        raise RuntimeError("down")
+
+    with pytest.raises(RuntimeError):
+        await heartbeat.beat(
+            ping_telegram=fails if broken == "telegram" else fine,
+            ping_database=fails if broken == "database" else fine,
+            path=path,
+        )
+
+    assert not path.exists(), (
+        "a beat wrote proof of health after a check failed - the health "
+        "check outside would read this as a working bot"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stale_beat_is_replaced_not_appended(tmp_path) -> None:
+    """Age is read from the modification time, so the file must be rewritten
+    rather than grown, and must never be left half-written for a reader."""
+    path = tmp_path / "heartbeat"
+
+    async def fine() -> None:
+        return None
+
+    await heartbeat.beat(ping_telegram=fine, ping_database=fine, path=path)
+    first = path.read_text()
+    time.sleep(0.01)
+    await heartbeat.beat(ping_telegram=fine, ping_database=fine, path=path)
+
+    assert path.read_text() != first
+    assert len(path.read_text()) < 500
+    assert not list(path.parent.glob("*.writing")), "left a temporary file behind"
+
+
+def test_the_bot_actually_starts_this(tmp_path) -> None:
+    """Wired, not merely written.
+
+    A heartbeat module nobody calls is a file that makes the health check
+    report a permanently dead bot, which is how a good alert gets switched
+    off in its first week.
+    """
+    source = (Path(__file__).resolve().parents[1] / "app" / "bot" / "main.py").read_text()
+    assert "heartbeat.run" in source, "main.py does not start the heartbeat task"
+
+
+# --------------------------------------------------------------------------
+# The host's half: run the script
+# --------------------------------------------------------------------------
+
+def run(tmp_path, *args, age_seconds=None, env=None):
+    """Run the script against a scratch directory, with a heartbeat of a
+    chosen age - or none at all."""
+    var = tmp_path / "var"
+    var.mkdir(exist_ok=True)
+    if age_seconds is not None:
+        beat = var / "heartbeat"
+        beat.write_text("test\n")
+        stamp = time.time() - age_seconds
+        os.utime(beat, (stamp, stamp))
+
+    environment = {
+        **os.environ,
+        "PROJECT_DIR": str(tmp_path),
+        "VAR_DIR": str(var),
+        "BOT_TOKEN": "test-token",
+        "HEALTHCHECK_CHAT_ID": "-1001234567890",
+        **(env or {}),
+    }
+    return subprocess.run(
+        ["bash", str(SCRIPT), *args],
+        capture_output=True, text=True, env=environment, cwd=str(tmp_path),
+    )
+
+
+def test_a_missing_heartbeat_is_down_not_fine(tmp_path) -> None:
+    """The mistake this file exists to prevent, rebuilt one level up.
+
+    A watcher that treats "no heartbeat yet" as healthy reports green for a
+    bot that has never started - which is precisely the silence it was built
+    to break, moved from the bot into the thing watching the bot.
+    """
+    result = run(tmp_path, "--dry-run")
+
+    assert result.returncode == 1
+    assert "WOULD SEND" in result.stdout
+    assert "never written a heartbeat" in result.stdout
+
+
+def test_a_fresh_heartbeat_says_nothing(tmp_path) -> None:
+    """Quiet when there is nothing to say - the rule from 7 October.
+
+    An alert that also fires when things are fine is an alert that gets
+    muted, and a muted alert is worth less than none because it is believed
+    to be working.
+    """
+    result = run(tmp_path, "--dry-run", age_seconds=30)
+
+    assert result.returncode == 0
+    assert "WOULD SEND" not in result.stdout
+
+
+def test_a_stale_heartbeat_raises_the_alarm(tmp_path) -> None:
+    result = run(tmp_path, "--dry-run", age_seconds=1200)
+
+    assert result.returncode == 1
+    assert "WOULD SEND" in result.stdout
+    assert "stopped responding" in result.stdout
+    assert "20 minutes" in result.stdout, "the alert should say how long"
+
+
+def test_it_alerts_once_and_then_stops_repeating(tmp_path) -> None:
+    """A message every five minutes until morning is a muted group.
+
+    The state file is what makes this work, so it is tested by running the
+    script twice against the same directory - the way cron will.
+    """
+    first = run(tmp_path, "--dry-run", age_seconds=1200)
+    second = run(tmp_path, "--dry-run", age_seconds=1500)
+
+    assert "WOULD SEND" in first.stdout
+    assert "WOULD SEND" not in second.stdout
+    assert "already alerted" in second.stdout
+
+
+def test_it_repeats_eventually(tmp_path) -> None:
+    """Once and never again is the opposite mistake: an outage that began at
+    three in the morning should still be saying so at nine."""
+    run(tmp_path, "--dry-run", age_seconds=1200)
+    again = run(tmp_path, "--dry-run", age_seconds=1500, env={"REMIND_SECONDS": "0"})
+
+    assert "WOULD SEND" in again.stdout
+    assert "ALERT REPEATED" in again.stdout
+
+
+def test_it_says_when_the_bot_comes_back(tmp_path) -> None:
+    """Recovery is news too, and it is the half that is usually forgotten.
+
+    Somebody who was told at 03:10 that the bot was down needs to be told it
+    came back without going to look.
+    """
+    run(tmp_path, "--dry-run", age_seconds=1200)
+    recovered = run(tmp_path, "--dry-run", age_seconds=10)
+
+    assert recovered.returncode == 0
+    assert "WOULD SEND" in recovered.stdout
+    assert "responding again" in recovered.stdout
+
+
+def test_recovery_is_announced_once(tmp_path) -> None:
+    run(tmp_path, "--dry-run", age_seconds=1200)
+    run(tmp_path, "--dry-run", age_seconds=10)
+    third = run(tmp_path, "--dry-run", age_seconds=10)
+
+    assert "WOULD SEND" not in third.stdout
+
+
+def test_status_is_readable_by_a_person(tmp_path) -> None:
+    healthy = run(tmp_path, "--status", age_seconds=20)
+    assert healthy.returncode == 0
+    assert "healthy" in healthy.stdout
+
+    unhealthy = run(tmp_path, "--status", age_seconds=9999)
+    assert "NOT HEALTHY" in unhealthy.stdout
+
+
+def test_status_answers_whether_cron_is_running(tmp_path) -> None:
+    """Who watches the watcher.
+
+    If cron stops, this script stops, and nothing says so - the one hole in
+    the design. It cannot be closed from inside the same script, but it can
+    be made answerable in one command instead of requiring somebody to
+    reason about it under pressure.
+    """
+    never = run(tmp_path, "--status", age_seconds=20)
+    assert "never run from cron" in never.stdout
+
+    run(tmp_path, "--dry-run", age_seconds=20)
+    after = run(tmp_path, "--status", age_seconds=20)
+    assert "last ran" in after.stdout
+
+
+def test_it_refuses_quietly_rather_than_pretending_when_unconfigured(tmp_path) -> None:
+    """No chat id means nobody is told. That must be loud, not assumed.
+
+    An unconfigured health check that exits 0 is the worst outcome available
+    here: it looks installed, it looks green, and it will never say a word.
+    """
+    result = run(
+        tmp_path, age_seconds=9999,
+        env={"HEALTHCHECK_CHAT_ID": "", "BOT_TOKEN": ""},
+    )
+
+    assert result.returncode != 0
+    assert "HEALTHCHECK_CHAT_ID" in result.stderr
+    assert "select telegram_chat_id" in result.stderr, (
+        "the refusal should say how to find the chat id, not just name it"
+    )

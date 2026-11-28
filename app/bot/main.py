@@ -33,7 +33,7 @@ from app.bot.routing import build_strategy
 from app.config import get_settings
 from app.db.base import init_engine, session_scope
 from app.domain.enums import ChatKind, StaffRole
-from app.services import archive, tron, wallet_watch
+from app.services import archive, heartbeat, tron, wallet_watch
 from app.services.gateway import AiogramGateway
 from app.services.throttle import ThrottledGateway
 
@@ -486,11 +486,19 @@ async def main() -> None:
     # be killed mid-forward.
     sweeper = asyncio.create_task(_archive_sweeper(deps.gateway()))
     watcher = asyncio.create_task(_wallet_watcher(deps.gateway()))
+
+    # The only one of the three whose absence is itself a signal. If this task
+    # dies, the heartbeat file goes stale and scripts/healthcheck.sh says so -
+    # which is the correct outcome, because a bot that cannot prove it is
+    # working should not be assumed to be working.
+    pulse = asyncio.create_task(heartbeat.run(bot, session_scope))
+
     try:
         await dp.start_polling(bot)
     finally:
         sweeper.cancel()
         watcher.cancel()
+        pulse.cancel()
 
 
 if __name__ == "__main__":

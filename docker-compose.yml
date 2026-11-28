@@ -60,6 +60,21 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nexterpay}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-nexterpay_ops}
       REDIS_URL: redis://redis:6379/0
+    volumes:
+      # How anything outside this container can tell the bot is alive.
+      #
+      # The bot rewrites var/heartbeat every minute, after proving Telegram
+      # and the database both answer; scripts/healthcheck.sh reads its age
+      # from the host, under cron, in no container. It has to be a bind mount
+      # rather than a named volume for exactly that reason - a named volume
+      # is only conveniently readable from inside Docker, and the whole point
+      # is to be readable when Docker is the thing that has gone wrong.
+      #
+      # The directory must be writable by uid 1000, which is the `nexterpay`
+      # user the image runs as. scripts/bootstrap-server.sh creates it that
+      # way; if it is missing, Docker creates it owned by root and the bot
+      # logs a heartbeat failure every minute.
+      - ./var:/app/var
     depends_on:
       db:
         condition: service_healthy

@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+#
+# Say something when the bot stops.
+#
+#     bash scripts/healthcheck.sh             # check, and alert if needed
+#     bash scripts/healthcheck.sh --dry-run   # say what it would send, send nothing
+#     bash scripts/healthcheck.sh --status    # one line, for a human
+#
+# Runs from the host's cron, in no container, and talks to Telegram directly
+# with curl. That is the entire point: the thing that would have told you the
+# bot is down is the bot, so the check cannot be part of it. It reads the
+# heartbeat file the bot rewrites every minute (app/services/heartbeat.py) and
+# alerts when it goes stale.
+#
+# Install:
+#
+#     */5 * * * * cd /root/nexterpay && bash scripts/healthcheck.sh >> /var/log/nexterpay-health.log 2>&1
+#
+# Three things it deliberately does:
+#
+#   * A missing heartbeat counts as down, not as fine. "Never written" and
+#     "working" must never produce the same answer - that is the failure mode
+#     this whole file exists to prevent, and it would be comic to rebuild it
+#     here.
+#
+#   * It alerts once when the bot goes down and once when it comes back, then
+#     repeats at most hourly while it is still down. An alert per cron tick is
+#     an alert nobody reads by breakfast.
+#
+#   * It sends with the bot's own token. Telegram does not care that our
+#     process has stopped; the API is still there and the token still works.
+#     The only outage this cannot report is a revoked token, and nothing could.
+#
+# What it does NOT cover, written here rather than left to be discovered: if
+# cron itself stops, nobody is watching the watcher. `--status` prints when
+# this last ran so that is answerable, but it is a question somebody has to
+# think to ask.
+
+set -euo pipefail
+
+PROJECT_DIR="${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+cd "$PROJECT_DIR"
+
+VAR_DIR="${VAR_DIR:-${PROJECT_DIR}/var}"
+HEARTBEAT_FILE="${HEARTBEAT_FILE:-${VAR_DIR}/heartbeat}"
+STATE_FILE="${STATE_FILE:-${VAR_DIR}/healthcheck.state}"
+LAST_RUN_FILE="${LAST_RUN_FILE:-${VAR_DIR}/healthcheck.lastrun}"
+
+# Five minutes, against a heartbeat written every sixty seconds. Wide enough
+# that a slow getMe or a database hiccup does not cry wolf; tight enough that
+# a real stop is known about before anybody has typed a message into a group
+# and waited.
+STALE_SECONDS="${STALE_SECONDS:-300}"
+
+# While it stays down, say so again this often. Not per tick.
+REMIND_SECONDS="${REMIND_SECONDS:-3600}"
+
+MODE="check"
+case "${1:-}" in
+  --dry-run) MODE="dry-run" ;;
+  --status)  MODE="status" ;;
+  "")        ;;
+  *) echo "Usage: bash scripts/healthcheck.sh [--dry-run|--status]" >&2; exit 2 ;;
+esac
+
+# shellcheck disable=SC1091
+[[ -f .env ]] && set -a && . ./.env && set +a
+
+mkdir -p "$VAR_DIR"
+
+now=$(date +%s)
+
+# --------------------------------------------------------------------------
+# How old is the proof?
+# --------------------------------------------------------------------------
+# `age` is seconds; `reason` is what a person needs to be told.
+if [[ -f "$HEARTBEAT_FILE" ]]; then
+  age=$(( now - $(stat -c %Y "$HEARTBEAT_FILE") ))
+  if (( age <= STALE_SECONDS )); then
+    healthy=1
+    reason="last beat ${age}s ago"
+  else
+    healthy=0
+    reason="no sign of life for $(( age / 60 )) minutes"
+  fi
+else
+  # Missing is down. See the note at the top.
+  age=-1
+  healthy=0
+  reason="the bot has never written a heartbeat"
+fi
+
+if [[ "$MODE" == "status" ]]; then
+  if (( healthy )); then
+    echo "Bot: healthy (${reason})"
+  else
+    echo "Bot: NOT HEALTHY - ${reason}"
+  fi
+  if [[ -f "$LAST_RUN_FILE" ]]; then
+    echo "This check last ran $(( ( now - $(stat -c %Y "$LAST_RUN_FILE") ) / 60 )) minutes ago"
+  else
+    echo "This check has never run from cron - is the crontab installed?"
+  fi
+  exit 0
+fi
+
+# Recorded before any alerting, so "did the check run?" is answerable even
+# when the alert itself failed.
+: > "$LAST_RUN_FILE"
+
+# --------------------------------------------------------------------------
+# What was it last time?
+# --------------------------------------------------------------------------
+previous="unknown"
+last_alert=0
+if [[ -f "$STATE_FILE" ]]; then
+  # shellcheck disable=SC1090
+  . "$STATE_FILE" || true
+  previous="${STATE:-unknown}"
+  last_alert="${LAST_ALERT:-0}"
+fi
+
+remember() {
+  printf 'STATE=%s\nLAST_ALERT=%s\nSINCE=%s\n' "$1" "$2" "$3" > "$STATE_FILE"
+}
+
+send() {
+  local text="$1"
+  if [[ "$MODE" == "dry-run" ]]; then
+    printf 'WOULD SEND: %s\n' "$text"
+    return 0
+  fi
+  if [[ -z "${BOT_TOKEN:-}" || -z "${HEALTHCHECK_CHAT_ID:-}" ]]; then
+    echo "healthcheck: BOT_TOKEN or HEALTHCHECK_CHAT_ID is not set in .env" >&2
+    echo "  the chat id of the Finance Operations group - find it with:" >&2
+    echo "    docker compose exec db psql -U \${POSTGRES_USER:-nexterpay} -d \${POSTGRES_DB:-nexterpay_ops} \\" >&2
+    echo "      -c \"select telegram_chat_id, kind, department from chats where kind = 'operations';\"" >&2
+    return 1
+  fi
+  curl -sS --max-time 20 \
+    -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${HEALTHCHECK_CHAT_ID}" \
+    --data-urlencode "text=${text}" \
+    -o /dev/null
+}
+
+# --------------------------------------------------------------------------
+# Decide, and say it once
+# --------------------------------------------------------------------------
+if (( healthy )); then
+  if [[ "$previous" == "down" ]]; then
+    down_since="${SINCE:-$now}"
+    minutes=$(( ( now - down_since ) / 60 ))
+    send "The bot is responding again, after ${minutes} minute(s). Anything a client sent while it was down is still in their group - it was not delivered to a topic here."
+    echo "recovered after ${minutes}m"
+  fi
+  remember ok 0 "$now"
+  exit 0
+fi
+
+# Down.
+message="⚠️ The bot has stopped responding — ${reason}.
+
+Nothing is being relayed in either direction while this lasts. On the server:
+
+    cd /root/nexterpay
+    docker compose ps
+    docker compose logs --tail=50 bot
+    docker compose up -d bot"
+
+if [[ "$previous" != "down" ]]; then
+  send "$message"
+  remember down "$now" "$now"
+  echo "ALERT SENT: ${reason}"
+elif (( now - last_alert >= REMIND_SECONDS )); then
+  send "$message"
+  remember down "$now" "${SINCE:-$now}"
+  echo "ALERT REPEATED: ${reason}"
+else
+  remember down "$last_alert" "${SINCE:-$now}"
+  echo "still down (${reason}); already alerted"
+fi
+
+# Non-zero so cron's own mail, and anything wrapping this, also knows.
+exit 1

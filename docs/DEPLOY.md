@@ -203,8 +203,13 @@ Fill in four things:
 BOT_TOKEN=8123456789:AAF...        # from BotFather, the TEST bot
 POSTGRES_PASSWORD=                 # see below
 ADMIN_BOOTSTRAP_ID=123456789       # your Telegram numeric id
+HEALTHCHECK_CHAT_ID=               # fill in after section 7 — see below
 LOG_LEVEL=INFO
 ```
+
+`HEALTHCHECK_CHAT_ID` is where the alert goes when the bot stops, and you
+cannot know it until the Operations group exists, so leave it blank for now
+and come back after section 7.
 
 Generate the database password on the server rather than inventing one:
 
@@ -368,6 +373,54 @@ that silently stopped six weeks ago is the normal way this goes wrong.
 Backups keep for 14 days, and the **newest seven are never deleted whatever
 their age** — otherwise a job that stopped running a fortnight ago would
 delete every copy you have on the day you next need one.
+
+### Know when the bot stops
+
+**The one failure that cannot announce itself.** Everything else this platform
+gets wrong, it says so. If the bot stops, polling just ceases: clients send
+messages into their groups and get silence, which looks exactly like a quiet
+night, and the first you hear is somebody asking why nobody answered.
+
+So the check runs on the host, under cron, in no container, and messages you
+with the bot's own token — Telegram does not care that our process has
+stopped.
+
+First tell it where to send. You need the chat id of the Finance Operations
+group:
+
+```bash
+docker compose exec db psql -U nexterpay -d nexterpay_ops \
+  -c "select telegram_chat_id, kind, department from chats where kind = 'operations';"
+```
+
+Put that number — it is negative, keep the minus sign — into `.env` as
+`HEALTHCHECK_CHAT_ID`, then check it before trusting it:
+
+```bash
+bash scripts/healthcheck.sh --status
+bash scripts/healthcheck.sh --dry-run    # says what it would send, sends nothing
+```
+
+Then schedule it. `crontab -e`, and add:
+
+```
+*/5 * * * * cd /root/nexterpay && /bin/bash scripts/healthcheck.sh >> /var/log/nexterpay-health.log 2>&1
+```
+
+It alerts once when the bot goes down, repeats hourly while it stays down, and
+says so again when it comes back. A heartbeat that has never been written
+counts as down — "not started" and "working" must not look the same.
+
+What it proves when it is quiet: the bot process is alive, its event loop is
+turning, Telegram answers and the token is valid, and the database is
+reachable. The bot re-proves all four every minute before writing the
+heartbeat. What it does not prove is that the polling loop is still consuming
+updates — a loop that turned without polling would stay quiet. No failure seen
+so far does that, but it is the honest edge.
+
+**Who watches the watcher:** nothing. If cron stops, this stops silently.
+`bash scripts/healthcheck.sh --status` says when it last ran, which makes that
+answerable in one command — worth doing alongside `backup.sh --check`.
 
 ### Restore
 
@@ -533,6 +586,10 @@ settling explicitly rather than by default.
    exist in the database.
 7. Take a backup before the first real trade, so there is a known-good
    starting point: `bash scripts/backup.sh`.
+8. Fill in `HEALTHCHECK_CHAT_ID`, install both cron lines, and prove them:
+   `bash scripts/healthcheck.sh --dry-run` and `bash scripts/backup.sh --check`.
+   Do this on the day, not in the first quiet week — the night nobody is
+   watching is the first one.
 
 ---
 
@@ -541,7 +598,10 @@ settling explicitly rather than by default.
 Fine for UAT, not sufficient for live client data:
 
 - No off-site backup of the database.
-- No monitoring or alerting if the bot stops.
+- Alerting is one cron job and one heartbeat file. It covers the bot stopping,
+  which was the gap that mattered; it is not monitoring. Nothing watches disk,
+  memory, certificate expiry or the database's own health, nothing records
+  history, and nothing watches the cron job itself.
 - It is in your account, not NexterPay's — an open question with them, and the
   answer probably ought to be theirs.
 - The bot token is a test one, which is correct now and must be replaced.
