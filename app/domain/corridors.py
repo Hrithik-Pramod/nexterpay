@@ -54,6 +54,20 @@ CURRENCY_COUNTRIES: dict[str, tuple[str, ...]] = {
     "PKR": ("PK",),
     "BDT": ("BD",),
     "PHP": ("PH",),
+    # India, added 28 November for the USDT/INR vendor going live.
+    #
+    # Not on Jason's list of 3 October because the vendor did not exist then.
+    # Without it a settlement line reading `IN 3158750/89,50` is refused by
+    # `parse_line` - the label is checked against this table - with "No
+    # settlement lines found", which reads like a formatting mistake rather
+    # than an unknown country.
+    #
+    # The deal would quote, order and confirm on both sides perfectly well:
+    # `parse_currency_code` takes any three letters, and the quote screen even
+    # offers INR as its example. It is only at settlement, after the money has
+    # moved, that the corridor turns out to be unknown - and the deal then
+    # sits at Awaiting settlement with no way to record it.
+    "INR": ("IN",),
 }
 
 # Derived, never hand-written. A country belongs to exactly one currency here,

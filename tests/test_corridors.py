@@ -128,3 +128,74 @@ def test_the_countries_from_their_own_settlement_lines(country, currency):
     conversation: XAF 606 and 604, XOF 585 and 583.
     """
     assert corridors.currency_for(country) == currency
+
+
+def test_a_currency_we_offer_as_an_example_can_be_settled() -> None:
+    """The quote prompt names currencies. Each one has to work end to end.
+
+    `/npquote` asks "which currency is the supplier quoting in? Three letters
+    - INR, NGN, PHP". On 28 November, the day before the USDT/INR vendor went
+    live, INR was one of the examples and was **not** a corridor this platform
+    knew.
+
+    `parse_currency_code` takes any three letters, so the deal quoted, ordered
+    and confirmed on both sides without complaint. Only at settlement, after
+    the money had moved, did `parse_line` refuse the block - it checks the
+    label against this table - with "No settlement lines found", which reads
+    like the desk mistyped something rather than like an unknown country.
+
+    The deal then sits at Awaiting settlement with no way to record it.
+
+    Offering a currency as an example is a promise that it works.
+    """
+    import re
+
+    from app.bot.handlers import fx as handlers
+    from app.domain.corridors import CURRENCY_COUNTRIES
+
+    prompts = [
+        v for v in vars(handlers).values()
+        if isinstance(v, str) and "Three letters" in v
+    ]
+    named: set[str] = set()
+    for prompt in prompts:
+        named |= set(re.findall(r"\b([A-Z]{3})\b", prompt))
+    named.discard("USD")
+
+    # Found in the handler source if it is not a module constant.
+    if not named:
+        import inspect
+        source = inspect.getsource(handlers)
+        for line in source.splitlines():
+            if "Three letters" in line:
+                named |= set(re.findall(r"\b([A-Z]{3})\b", line))
+        named -= {"USD"}
+
+    assert named, "the currency prompt has moved; this guard is watching nothing"
+    unknown = named - set(CURRENCY_COUNTRIES)
+    assert not unknown, (
+        f"the quote screen offers {sorted(unknown)} as an example, but there "
+        f"is no corridor for it - so a deal quoted in it cannot be settled, "
+        f"and nobody finds out until after the money has moved"
+    )
+
+
+def test_india_round_trips_because_it_goes_live_tomorrow() -> None:
+    """The specific corridor, named so it cannot quietly disappear."""
+    from decimal import Decimal
+
+    from app.domain import settlement_text
+    from app.domain.corridors import sole_country
+
+    assert sole_country("INR") == "IN", (
+        "INR must name exactly one country, or the settlement flow has to "
+        "stop and ask which one on every Indian payment"
+    )
+
+    parsed = settlement_text.parse("IN 3158750/89,50=35 293,296")
+    assert len(parsed.lines) == 1, (
+        "an Indian settlement line, written the way this desk writes one, "
+        "is not being recognised"
+    )
+    assert parsed.lines[0].label == "IN"
+    assert parsed.lines[0].rate == Decimal("89.50")
