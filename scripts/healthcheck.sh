@@ -90,23 +90,11 @@ else
   reason="the bot has never written a heartbeat"
 fi
 
-if [[ "$MODE" == "status" ]]; then
-  if (( healthy )); then
-    echo "Bot: healthy (${reason})"
-  else
-    echo "Bot: NOT HEALTHY - ${reason}"
-  fi
-  if [[ -f "$LAST_RUN_FILE" ]]; then
-    echo "This check last ran $(( ( now - $(stat -c %Y "$LAST_RUN_FILE") ) / 60 )) minutes ago"
-  else
-    echo "This check has never run from cron - is the crontab installed?"
-  fi
-  exit 0
-fi
-
-# Recorded before any alerting, so "did the check run?" is answerable even
-# when the alert itself failed.
-: > "$LAST_RUN_FILE"
+# `--status` is handled below rather than here, because it reports where the
+# alert would go and that needs `where_to_send`, which is defined further
+# down. Worth the awkwardness: "healthy, and the alarm is wired to this
+# group" is the answer somebody actually wants, and "healthy" alone is the
+# answer that lets an unwired alarm sit there looking fine.
 
 # --------------------------------------------------------------------------
 # What was it last time?
@@ -124,15 +112,89 @@ remember() {
   printf 'STATE=%s\nLAST_ALERT=%s\nSINCE=%s\n' "$1" "$2" "$3" > "$STATE_FILE"
 }
 
-send() {
-  local text="$1"
-  if [[ "$MODE" == "dry-run" ]]; then
-    printf 'WOULD SEND: %s\n' "$text"
+CHAT_CACHE="${CHAT_CACHE:-${VAR_DIR}/healthcheck.chat}"
+
+where_to_send() {
+  # Configured explicitly wins, always.
+  if [[ -n "${HEALTHCHECK_CHAT_ID:-}" ]]; then
+    printf '%s' "$HEALTHCHECK_CHAT_ID"
     return 0
   fi
-  if [[ -z "${BOT_TOKEN:-}" || -z "${HEALTHCHECK_CHAT_ID:-}" ]]; then
-    echo "healthcheck: BOT_TOKEN or HEALTHCHECK_CHAT_ID is not set in .env" >&2
-    echo "  the chat id of the Finance Operations group - find it with:" >&2
+
+  # Otherwise look it up and remember it.
+  #
+  # Added after watching this refuse to run on the server for want of one
+  # number that the database already knows. A health check that needs a
+  # manual step before it works is a health check that spends its first
+  # fortnight not working, and nobody finds out, because not working looks
+  # exactly like nothing being wrong.
+  #
+  # Cached because the lookup needs the database, and the alert is most
+  # needed precisely when things are broken. Once a healthy run has written
+  # the cache, a later outage does not depend on Postgres answering.
+  if [[ -s "$CHAT_CACHE" ]]; then
+    cat "$CHAT_CACHE"
+    return 0
+  fi
+
+  command -v docker >/dev/null 2>&1 || return 1
+
+  local found
+  found=$(docker compose exec -T db psql -U "${POSTGRES_USER:-nexterpay}" \
+            -d "${POSTGRES_DB:-nexterpay_ops}" -tAc \
+            "select telegram_chat_id from chats
+              where kind::text = 'operations'
+              order by (department::text = 'finance') desc, id
+              limit 1;" 2>/dev/null | tr -d '[:space:]') || true
+
+  if [[ -n "$found" ]]; then
+    printf '%s' "$found" > "$CHAT_CACHE"
+    printf '%s' "$found"
+    return 0
+  fi
+  return 1
+}
+
+if [[ "$MODE" == "status" ]]; then
+  if (( healthy )); then
+    echo "Bot: healthy (${reason})"
+  else
+    echo "Bot: NOT HEALTHY - ${reason}"
+  fi
+
+  destination="$(where_to_send || true)"
+  if [[ -n "$destination" ]]; then
+    echo "Alerts go to chat ${destination}"
+  else
+    echo "Alerts go NOWHERE - no HEALTHCHECK_CHAT_ID and no Operations group found"
+  fi
+
+  if [[ -f "$LAST_RUN_FILE" ]]; then
+    echo "This check last ran $(( ( now - $(stat -c %Y "$LAST_RUN_FILE") ) / 60 )) minutes ago"
+  else
+    echo "This check has never run from cron - is the crontab installed?"
+  fi
+  exit 0
+fi
+
+# Recorded before any alerting, so "did the check run?" is answerable even
+# when the alert itself failed.
+: > "$LAST_RUN_FILE"
+
+send() {
+  local text="$1"
+  local chat
+  chat="$(where_to_send || true)"
+
+  if [[ "$MODE" == "dry-run" ]]; then
+    printf 'WOULD SEND to %s: %s\n' "${chat:-<nowhere - no Operations group found>}" "$text"
+    return 0
+  fi
+  if [[ -z "${BOT_TOKEN:-}" || -z "$chat" ]]; then
+    echo "healthcheck: nowhere to send the alert." >&2
+    echo "  BOT_TOKEN must be in .env, and either HEALTHCHECK_CHAT_ID is set" >&2
+    echo "  or an Operations group must be registered for me to find one." >&2
+    echo "  To set it by hand, the chat id comes from:" >&2
     echo "    docker compose exec db psql -U \${POSTGRES_USER:-nexterpay} -d \${POSTGRES_DB:-nexterpay_ops} \\" >&2
     echo "      -c \"select telegram_chat_id, kind, department from chats where kind = 'operations';\"" >&2
     return 1

@@ -385,21 +385,24 @@ So the check runs on the host, under cron, in no container, and messages you
 with the bot's own token — Telegram does not care that our process has
 stopped.
 
-First tell it where to send. You need the chat id of the Finance Operations
-group:
+It finds the Finance Operations group by itself and remembers the chat id, so
+there is nothing to configure. Check that it did, before trusting it:
+
+```bash
+bash scripts/healthcheck.sh --status
+bash scripts/healthcheck.sh --dry-run    # says what it would send, sends nothing
+```
+
+`--status` prints where the alert would go. If it says **NOWHERE**, nothing
+will ever tell you the bot has stopped — set `HEALTHCHECK_CHAT_ID` in `.env`
+by hand:
 
 ```bash
 docker compose exec db psql -U nexterpay -d nexterpay_ops \
   -c "select telegram_chat_id, kind, department from chats where kind = 'operations';"
 ```
 
-Put that number — it is negative, keep the minus sign — into `.env` as
-`HEALTHCHECK_CHAT_ID`, then check it before trusting it:
-
-```bash
-bash scripts/healthcheck.sh --status
-bash scripts/healthcheck.sh --dry-run    # says what it would send, sends nothing
-```
+The number is negative; keep the minus sign.
 
 Then schedule it. `crontab -e`, and add:
 
@@ -586,8 +589,9 @@ settling explicitly rather than by default.
    exist in the database.
 7. Take a backup before the first real trade, so there is a known-good
    starting point: `bash scripts/backup.sh`.
-8. Fill in `HEALTHCHECK_CHAT_ID`, install both cron lines, and prove them:
-   `bash scripts/healthcheck.sh --dry-run` and `bash scripts/backup.sh --check`.
+8. Install both cron lines and prove them: `bash scripts/healthcheck.sh
+   --status` (it must name a chat, not say NOWHERE) and `bash
+   scripts/backup.sh --check`.
    Do this on the day, not in the first quiet week — the night nobody is
    watching is the first one.
 

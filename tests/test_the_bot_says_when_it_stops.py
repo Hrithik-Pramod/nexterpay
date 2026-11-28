@@ -238,6 +238,44 @@ def test_status_is_readable_by_a_person(tmp_path) -> None:
     assert "NOT HEALTHY" in unhealthy.stdout
 
 
+def test_status_says_where_the_alert_would_go(tmp_path) -> None:
+    """"Healthy" alone lets an unwired alarm sit there looking fine.
+
+    This was not hypothetical: on 28 November the script refused to run on
+    the server because nobody had filled in the chat id, while `--status`
+    cheerfully reported a healthy bot. The two facts a person needs are
+    whether the bot is up and whether anything would tell them if it were
+    not, and only one of them was being answered.
+    """
+    wired = run(tmp_path, "--status", age_seconds=20)
+    assert "Alerts go to chat -1001234567890" in wired.stdout
+
+    unwired = run(tmp_path, "--status", age_seconds=20, env={"HEALTHCHECK_CHAT_ID": ""})
+    assert "NOWHERE" in unwired.stdout
+
+
+def test_a_configured_chat_id_wins_over_the_cache(tmp_path) -> None:
+    """Explicit configuration must not be quietly overridden by something
+    this script worked out for itself three weeks ago."""
+    (tmp_path / "var").mkdir(exist_ok=True)
+    (tmp_path / "var" / "healthcheck.chat").write_text("-100999999")
+
+    result = run(tmp_path, "--status", age_seconds=20)
+    assert "-1001234567890" in result.stdout
+    assert "-100999999" not in result.stdout
+
+
+def test_a_cached_chat_id_is_used_when_nothing_is_configured(tmp_path) -> None:
+    """The lookup needs the database, and the alert is most needed when
+    things are broken. Once a healthy run has cached the number, a later
+    outage does not depend on Postgres answering."""
+    (tmp_path / "var").mkdir(exist_ok=True)
+    (tmp_path / "var" / "healthcheck.chat").write_text("-100555000")
+
+    result = run(tmp_path, "--status", age_seconds=20, env={"HEALTHCHECK_CHAT_ID": ""})
+    assert "Alerts go to chat -100555000" in result.stdout
+
+
 def test_status_answers_whether_cron_is_running(tmp_path) -> None:
     """Who watches the watcher.
 
