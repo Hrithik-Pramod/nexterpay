@@ -194,16 +194,12 @@ send() {
     printf 'WOULD SEND to %s: %s\n' "${chat:-<nowhere - no Operations group found>}" "$text"
     return 0
   fi
-  if ! command -v curl >/dev/null 2>&1; then
-    # Checked rather than assumed. curl is on almost every host and is not on
-    # some - python:3.12-slim, where this suite runs on the server, has no
-    # curl at all. Without this the alert fails with "curl: command not
-    # found" at the one moment anybody needed it, having already been
-    # recorded as sent.
-    echo "healthcheck: curl is not installed - the alert cannot be sent." >&2
-    echo "  apt-get install -y curl" >&2
-    return 1
-  fi
+  # Configuration before environment, deliberately. Both are reasons the
+  # alert cannot be sent, but only one of them is something the person
+  # reading this has to decide anything about: a missing chat id means
+  # nobody has said where alerts go, while a missing curl is a one-line fix
+  # the message itself contains. Reporting curl first buried the question on
+  # a machine that had neither.
   if [[ -z "${BOT_TOKEN:-}" || -z "$chat" ]]; then
     echo "healthcheck: nowhere to send the alert." >&2
     echo "  BOT_TOKEN must be in .env, and either HEALTHCHECK_CHAT_ID is set" >&2
@@ -211,6 +207,16 @@ send() {
     echo "  To set it by hand, the chat id comes from:" >&2
     echo "    docker compose exec db psql -U \${POSTGRES_USER:-nexterpay} -d \${POSTGRES_DB:-nexterpay_ops} \\" >&2
     echo "      -c \"select telegram_chat_id, kind, department from chats where kind = 'operations';\"" >&2
+    return 1
+  fi
+
+  # Checked rather than assumed. curl is on almost every host and is not on
+  # some - python:3.12-slim, where this suite runs on the server, has none at
+  # all. Without this the alert fails with "curl: command not found" at the
+  # one moment anybody needed it, having already been recorded as sent.
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "healthcheck: curl is not installed - the alert cannot be sent." >&2
+    echo "  apt-get install -y curl" >&2
     return 1
   fi
   # `$chat`, not `$HEALTHCHECK_CHAT_ID`.
