@@ -100,6 +100,29 @@ class TelegramGateway(Protocol):
     ) -> None: ...
 
 
+# What Telegram says when the topic you are deleting is not there.
+#
+# Observed, not guessed. `TOPIC_ID_INVALID` is the one it actually returns and
+# is the one that was missing; the others are kept because this is cheap and
+# because the Bot API's error strings are not a documented, stable contract -
+# being generous about "it is already gone" costs nothing, since the worst
+# case is that a delete which failed for an unrelated reason is treated as
+# done, and the topic is still there to be found.
+#
+# Matched case-insensitively against the whole message for the same reason.
+_ALREADY_GONE = (
+    "topic_id_invalid",
+    "topic_deleted",
+    "message thread not found",
+    "not found",
+)
+
+
+def _means_already_gone(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _ALREADY_GONE)
+
+
 class AiogramGateway:
     """Production implementation."""
 
@@ -233,13 +256,32 @@ class AiogramGateway:
         A topic already gone is not an error. The sweep that calls this runs on
         a timer and a timer that failed halfway will run again, so arriving to
         find the work already done is the ordinary case, not a fault.
+
+        That tolerance did not work until 29 November. It tested for
+        "TOPIC_DELETED" and "not found", which are not what Telegram says -
+        the real answer is
+
+            Bad Request: TOPIC_ID_INVALID
+
+        so every already-deleted topic raised, for as long as this has
+        existed. The strings had been guessed from how the API ought to read
+        rather than taken from what it returns, and nothing noticed because
+        the path only runs on a retry.
+
+        It is not cosmetic. `archive.sweep` deletes a topic after copying a
+        ticket into the archive, and only writes `archived_at` once that
+        succeeds - so a topic somebody had already removed by hand left its
+        ticket failing every fifteen minutes, for ever. The reset script is
+        where it surfaced: a second run reported all 130 topics as failures
+        and told whoever ran it to go and clear them by hand, when every one
+        of them was already gone.
         """
         try:
             await self._bot.delete_forum_topic(
                 chat_id=chat_id, message_thread_id=thread_id
             )
         except TelegramBadRequest as exc:
-            if "TOPIC_DELETED" not in str(exc) and "not found" not in str(exc).lower():
+            if not _means_already_gone(exc):
                 raise
             logger.info("Topic %s in %s was already gone", thread_id, chat_id)
 
