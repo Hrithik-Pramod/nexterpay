@@ -24,6 +24,8 @@ from __future__ import annotations
 import pathlib
 import re
 
+import pytest
+
 SOURCE = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "reset_environment.py"
 
 
@@ -148,3 +150,76 @@ def test_it_says_what_it_cannot_do() -> None:
 
     assert "General topic cannot be deleted by anybody" in doc
     assert "ordinary messages in an ordinary group, not topics" in doc
+
+
+# --------------------------------------------------------------------------
+# The gateway it uses, tested by building one
+# --------------------------------------------------------------------------
+#
+# Everything above this line reads the source and matches patterns in it, and
+# that is a weakness this suite has been bitten by three times: a guard that
+# inspects text accepts anything that looks right. These two run the code.
+
+
+def test_the_reset_paces_itself_against_telegram() -> None:
+    """130 topic deletions, back to back, mostly into two chats.
+
+    Telegram allows roughly twenty operations a minute per chat and answers
+    429 beyond that. A 429 in the deletion loop is not a retry-later
+    inconvenience: the loop logs it and carries on, and then the database is
+    wiped, taking with it the only record of which thread ids existed. The
+    topic stays in Telegram for ever with nothing able to address it - which
+    this file's own module docstring calls the one thing that cannot be got
+    wrong.
+
+    The script used a bare AiogramGateway until 29 November. The dry run on
+    the UAT box printed "Topics to delete: 130" the night before go-live, and
+    that number is what made it obvious.
+    """
+    import importlib.util
+
+    from app.services.throttle import ThrottledGateway
+
+    spec = importlib.util.spec_from_file_location(
+        "reset_environment",
+        pathlib.Path(__file__).resolve().parents[1] / "scripts" / "reset_environment.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class FakeSettings:
+        bot_token = "123456:AAHtesttokentesttokentestt-oken1234567"
+
+    gateway = module._gateway(FakeSettings())
+
+    assert isinstance(gateway, ThrottledGateway), (
+        "the reset deletes topics through an unthrottled gateway; a 429 "
+        "orphans a topic permanently"
+    )
+    assert hasattr(gateway, "delete_topic"), (
+        "the throttled wrapper does not cover delete_topic, so wrapping it "
+        "changes nothing for the only call this script makes"
+    )
+
+
+def test_a_missing_token_stops_it_before_it_deletes_anything() -> None:
+    """Refusing early matters here more than it usually does.
+
+    Without a token the topics cannot be deleted, and a run that wiped the
+    rows anyway would leave every topic unreachable - the same permanent
+    orphaning, reached by a different route.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "reset_environment",
+        pathlib.Path(__file__).resolve().parents[1] / "scripts" / "reset_environment.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class NoToken:
+        bot_token = ""
+
+    with pytest.raises(SystemExit):
+        module._gateway(NoToken())

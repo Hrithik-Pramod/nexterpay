@@ -87,6 +87,7 @@ from app.db.models import (
 )
 from app.domain.enums import ChatKind
 from app.services.gateway import AiogramGateway
+from app.services.throttle import ThrottledGateway
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("reset")
@@ -199,7 +200,7 @@ async def run(*, confirm: str | None, counterparties: bool) -> int:
         return 0
 
     # ---- topics first, always ----
-    gateway = AiogramGateway(_bot(settings))
+    gateway = _gateway(settings)
     deleted = failed = 0
     for chat_id, thread_id, label in topics:
         try:
@@ -238,6 +239,29 @@ def _bot(settings):
     if not settings.bot_token:
         raise SystemExit("BOT_TOKEN is not set; cannot delete topics.")
     return Bot(token=settings.bot_token)
+
+
+def _gateway(settings):
+    """Throttled, which this script needs more than anything else does.
+
+    It was a bare `AiogramGateway` until 29 November, when a dry run on the
+    UAT box reported 130 topics to delete and that number made the problem
+    obvious: the loop below calls `deleteForumTopic` 130 times, back to back,
+    mostly into two chats. Telegram allows about twenty operations a minute
+    per chat and answers 429 after that.
+
+    A 429 here is not a retry-later inconvenience. The loop catches every
+    exception, logs it and moves on - and then the database is wiped, taking
+    with it the only record of which thread ids existed. The topic stays in
+    Telegram for ever with nothing left that can address it. That is the
+    outcome this file's own docstring calls the one thing that cannot be got
+    wrong, and the gateway it used could not avoid it.
+
+    `ThrottledGateway` paces the calls and honours `retry_after`, exactly as
+    the bot does for the archive sweep - which is the same burst in the same
+    direction. The reset is slower for it. It is meant to be.
+    """
+    return ThrottledGateway(AiogramGateway(_bot(settings)))
 
 
 def main() -> int:
