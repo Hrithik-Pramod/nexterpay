@@ -223,3 +223,129 @@ def test_a_missing_token_stops_it_before_it_deletes_anything() -> None:
 
     with pytest.raises(SystemExit):
         module._gateway(NoToken())
+
+
+# --------------------------------------------------------------------------
+# The wipe list cannot be allowed to go stale
+# --------------------------------------------------------------------------
+
+def _reset_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "reset_environment",
+        pathlib.Path(__file__).resolve().parents[1] / "scripts" / "reset_environment.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# What a reset deliberately keeps. Every one of these is a decision somebody
+# made and wrote down in the module docstring: the groups and their
+# registration, staff and their levels, counterparties and their codes, the
+# imported supplier account registry, the wallet and other settings, and the
+# counters, which are reset rather than deleted.
+KEPT_ON_PURPOSE = {
+    "Chat",
+    "Client",
+    "Staff",
+    "StaffDepartment",
+    "GroupLead",
+    "SupplierAccount",
+    "Setting",
+    "ReferenceCounter",
+    "FxReferenceCounter",
+    "SettlementReferenceCounter",
+}
+
+
+def test_every_table_is_either_wiped_or_deliberately_kept() -> None:
+    """The failure that actually happened, in the form that prevents it.
+
+    `WIPE_IN_ORDER` is written out by hand, and the comment above it explains
+    why: a list reflected from the metadata quietly grows, and "quietly grows"
+    is the last property you want in the thing that deletes everything. That
+    reasoning is right and the cost of it is this - the list quietly goes
+    *stale* instead.
+
+    Settlements and their allocations were added six weeks after the list was
+    written. On 29 November the reset deleted all 130 Telegram topics and then
+    failed on a foreign key, which rolled the database back and left the
+    topics gone: precisely the state the script is built to avoid.
+
+    So the reflection lives here instead. The script stays explicit; adding a
+    table forces a decision in one of these two lists, and the test says which
+    table and what the decision is.
+    """
+    from app.db.models import Base
+
+    module = _reset_module()
+    wiped = {model.__name__ for model in module.WIPE_IN_ORDER}
+    known = {mapper.class_.__name__ for mapper in Base.registry.mappers}
+
+    unaccounted = known - wiped - KEPT_ON_PURPOSE
+    assert not unaccounted, (
+        f"{sorted(unaccounted)} is in the database and the reset neither "
+        f"wipes it nor keeps it on purpose. Add it to WIPE_IN_ORDER in "
+        f"scripts/reset_environment.py, or to KEPT_ON_PURPOSE here if a "
+        f"reset should leave it alone."
+    )
+
+    vanished = KEPT_ON_PURPOSE - known
+    assert not vanished, (
+        f"{sorted(vanished)} no longer exists - this list is out of date and "
+        f"is hiding whatever replaced it."
+    )
+
+
+def test_the_wipe_order_respects_every_foreign_key() -> None:
+    """Children before parents, checked against the real schema.
+
+    `delete(FxOrder)` fails while anything still points at an fx_order, and
+    the ordering was being maintained by hand and by memory. This derives the
+    constraint from the tables themselves, so a new relationship between two
+    tables that are both already in the list is caught too - which hand
+    ordering would not be.
+    """
+    from app.db.models import Base
+
+    module = _reset_module()
+    position = {
+        model.__tablename__: index
+        for index, model in enumerate(module.WIPE_IN_ORDER)
+    }
+
+    problems = []
+    for table_name, table in Base.metadata.tables.items():
+        if table_name not in position:
+            continue
+        for key in table.foreign_keys:
+            parent = key.column.table.name
+            if parent in position and position[parent] < position[table_name]:
+                problems.append(
+                    f"{table_name} points at {parent}, but {parent} is deleted first"
+                )
+
+    assert not problems, (
+        "the wipe order violates a foreign key:\n  " + "\n  ".join(problems)
+    )
+
+
+def test_all_three_counters_go_back_to_the_start() -> None:
+    """A cleared environment must not start at SET-1004.
+
+    Only the request and FX counters were being reset. SET-1003 was issued on
+    28 November, so the first settlement after a clean start would have been
+    SET-1004 - a reference implying three earlier settlements that nobody can
+    find, in the one part of this product that exists to make money
+    traceable.
+    """
+    source = (
+        pathlib.Path(__file__).resolve().parents[1] / "scripts" / "reset_environment.py"
+    ).read_text()
+    counters = re.search(r"for counter in \(([^)]*)\)", source)
+
+    assert counters, "could not find the counter reset"
+    for name in ("ReferenceCounter", "FxReferenceCounter", "SettlementReferenceCounter"):
+        assert name in counters.group(1), f"{name} is not reset"

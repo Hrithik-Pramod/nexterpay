@@ -82,6 +82,9 @@ from app.db.models import (
     FxReferenceCounter,
     Message,
     ReferenceCounter,
+    Settlement,
+    SettlementAllocation,
+    SettlementReferenceCounter,
     WorkItem,
     WorkItemLink,
 )
@@ -104,6 +107,22 @@ WIPE_IN_ORDER = [
     WorkItemLink,
     BroadcastDelivery,
     Broadcast,
+    # Settlements and their allocations were added six weeks after this list
+    # was written and nobody came back to it. The reset failed on the UAT box
+    # on 29 November, the night before go-live, with
+    #
+    #   update or delete on table "fx_orders" violates foreign key constraint
+    #   "fk_settlement_allocations_fx_order_id_fx_orders"
+    #
+    # and it failed at the seventh of eight deletes - after all 130 Telegram
+    # topics had already been deleted. The transaction rolled back, so the
+    # database was unharmed and the topics were gone: the one state the whole
+    # script is arranged to avoid, reached from the other end.
+    #
+    # Allocations before settlements, and both before fx_orders, because an
+    # allocation points at each of them.
+    SettlementAllocation,
+    Settlement,
     FxOrder,
     WorkItem,
 ]
@@ -226,7 +245,11 @@ async def run(*, confirm: str | None, counterparties: bool) -> int:
             await session.execute(delete(model))
         if counterparties:
             await session.execute(delete(Client))
-        for counter in (ReferenceCounter, FxReferenceCounter):
+        # All three, not two. SET-1003 was issued on 28 November and the
+        # settlement counter was not being reset, so a cleared environment
+        # would have started its first real settlement at SET-1004 - a
+        # reference implying three settlements nobody can find.
+        for counter in (ReferenceCounter, FxReferenceCounter, SettlementReferenceCounter):
             await session.execute(update(counter).values(next_value=COUNTER_START))
 
     logger.info("Done. The next request will be #%d.", COUNTER_START)
